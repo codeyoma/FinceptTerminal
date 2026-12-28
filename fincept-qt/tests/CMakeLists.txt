@@ -1220,6 +1220,77 @@ fincept_add_test(tst_equity_financials_analytics
 fincept_add_test(tst_tickerall_symbols
     tst_tickerall_symbols.cpp)
 
+# src/trading/exchanges/hyperliquid/HyperliquidSigner.{h,cpp} — OpenSSL 3+
+# EVP_PKEY secp256k1 ECDSA signing, EIP-712 digest, low-s, recovery id v,
+# and known-vector checks (RFC 6979 deterministic nonce on OpenSSL 3.2+).
+fincept_add_test(tst_hyperliquid_signer
+    tst_hyperliquid_signer.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/exchanges/hyperliquid/HyperliquidSigner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/exchanges/hyperliquid/Keccak256.cpp")
+target_link_libraries(tst_hyperliquid_signer PRIVATE OpenSSL::Crypto)
+
+# src/services/portfolio/PortfolioValuation.{h,cpp} — multi-currency cost FX basis
+fincept_add_test(tst_portfolio_valuation
+    tst_portfolio_valuation.cpp
+    "${PROJECT_SOURCE_DIR}/src/services/portfolio/PortfolioValuation.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/market/InstrumentCurrency.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/market/MarketSessions.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.h"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/CurrencyTable.cpp")
+
+# BrokerHttp mock tests for Zerodha, Fyers, Upstox, Alpaca, Angel One, and Dhan
+fincept_add_test(tst_broker_adapters
+    tst_broker_adapters.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/BrokerHttp.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/zerodha/ZerodhaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/tradier/TradierBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/instruments/InstrumentService.h"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/fyers/FyersBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/upstox/UpstoxBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/alpaca/AlpacaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/angelone/AngelOneBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/dhan/DhanBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/kotak/KotakBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/ibkr/IBKRBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_broker_adapters PRIVATE Qt6::Network)
+
+# src/services/workflow/ExpressionEngine.{h,cpp} — lexer + recursive-descent AST
+# parser/evaluator supporting ( ), !, + - * /, free function calls backed by
+# Extensions, comparisons, && / ||, templates, and legacy path syntax.
+fincept_add_test(tst_expression_engine
+    tst_expression_engine.cpp
+    "${PROJECT_SOURCE_DIR}/src/services/workflow/ExpressionEngine.cpp"
+    "${PROJECT_SOURCE_DIR}/src/services/workflow/Extensions.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.h"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/CurrencyTable.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/NumberFormat.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/DateFormat.cpp")
+
+# src/trading/LatencyTracker.{h,cpp} + v067_order_latency.cpp — background SQLite
+# batch persistence, WAL + busy_timeout, ORDER-forever / DATA-auto-purge retention,
+# restart reload, and concurrent producers.
+fincept_add_test(tst_latency_tracker
+    tst_latency_tracker.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/LatencyTracker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/v067_order_latency.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/MigrationRunner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/SqliteSupport.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_latency_tracker PRIVATE Qt6::Sql)
+
+# src/storage/sqlite/migrations/v068_paper_gtt.cpp — schema & idempotency tests
+fincept_add_test(tst_paper_gtt
+    tst_paper_gtt.cpp
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/v068_paper_gtt.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/MigrationRunner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/SqliteSupport.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_paper_gtt PRIVATE Qt6::Sql)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)
