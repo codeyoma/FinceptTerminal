@@ -5,7 +5,9 @@ name: Release — Build All Installers
 #   • git tag push  (v*)  → builds installers, creates GH Release, updates README
 #   • workflow_dispatch   → manual run (skips release + README update);
 #                           "only: flatpak" builds just the Flatpak bundle,
-#                           "only: deb" just the Linux .deb (+ verify-deb)
+#                           "only: deb" just the Linux .deb (+ verify-deb),
+#                           "only: windows" just the Windows installer,
+#                           "only: macos" just the macOS installer
 # Linux deliverables: the Flatpak (main) and the .deb. No AppImage / .rpm.
 # ─────────────────────────────────────────────────────────────────────────────
 on:
@@ -22,6 +24,8 @@ on:
           - all
           - flatpak
           - deb
+          - windows
+          - macos
 
 env:
   BUILD_TYPE: Release
@@ -43,7 +47,7 @@ jobs:
     name: Windows x64 Installer
     # A manual run may ask for one Linux package alone; tag pushes carry no
     # inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
     runs-on: windows-2022
 
     steps:
@@ -85,13 +89,13 @@ jobs:
           echo "OPENSSL_ROOT_DIR=$OPENSSL_DIR" >> "$GITHUB_ENV"
           echo "ZLIB_ROOT=$ZLIB_DIR" >> "$GITHUB_ENV"
           ls "$OPENSSL_DIR/lib/libcrypto.lib" && echo "libcrypto.lib confirmed"
-          # vcpkg's static-md zlib ships the archive as "zs.lib", a name stock
+          # vcpkg's static-md zlib ships the archive as "zs.lib" ("libzs.lib" since zlib 1.4), a name stock
           # CMake FindZLIB does NOT search for (it looks for z/zlib/zlib1/...).
           # Alias it to "zlib.lib" so find_package(ZLIB) links the static
           # archive instead of falling through to a stray system zlib (the
           # v4.1.0 "z.dll" failure mode). It's a copy, so the archive is intact.
           if [ ! -f "$ZLIB_DIR/lib/zlib.lib" ]; then
-            ALT="$(ls "$ZLIB_DIR"/lib/z*.lib 2>/dev/null | head -1 || true)"
+            ALT="$(ls "$ZLIB_DIR"/lib/z*.lib "$ZLIB_DIR"/lib/libz*.lib 2>/dev/null | head -1 || true)"
             if [ -n "$ALT" ]; then cp "$ALT" "$ZLIB_DIR/lib/zlib.lib"; echo "Aliased $(basename "$ALT") -> zlib.lib"; fi
           fi
           if [ ! -f "$ZLIB_DIR/lib/zlib.lib" ]; then
@@ -164,7 +168,16 @@ jobs:
       - name: Build
         shell: bash
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | tee build.log
+
+      # Every compile and link error, as annotations on the run's page (ci_errors.py).
+      - name: All errors of the Windows build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python ../.github/scripts/ci_errors.py build.log "the Windows build"
 
       # ── Verify ───────────────────────────────────────────────────────────
       - name: Verify binary
@@ -505,71 +518,105 @@ jobs:
         shell: bash
         working-directory: fincept-qt
         timeout-minutes: 25
-        run: bash ../.github/scripts/ci_app_checks.sh selftests "build/Release/${{ env.APP_NAME }}.exe" ci
+        run: |
+          set -o pipefail
+          bash ../.github/scripts/ci_app_checks.sh selftests "build/Release/${{ env.APP_NAME }}.exe" ci 2>&1 | tee selftests.log
 
-      # ── Authenticode sign the application binary ──────────────────────────
-      # Runs BEFORE cpack so the signed exe is what lands in the installer
-      # payload. Without this, every Windows user hits a SmartScreen "unknown
-      # publisher" block on the primary platform — and for an app that stores
-      # broker credentials, an unsigned installer is also trivially
-      # substitutable by a phishing build.
-      #
-      # Credentials come from an Azure Key Vault code-signing certificate
-      # (AzureSignTool). Set these five repo secrets to enable signing:
-      #   AZ_KV_URL        vault URI, e.g. https://myvault.vault.azure.net
-      #   AZ_KV_CLIENT_ID  service-principal / app registration client id
-      #   AZ_KV_SECRET     service-principal client secret
-      #   AZ_KV_CERT       certificate name inside the vault
-      #   AZ_TENANT        Entra tenant id
-      # Optional: AZ_TIMESTAMP_URL (defaults to DigiCert's RFC-3161 server;
-      # use http://timestamp.acs.microsoft.com for Azure Trusted Signing).
-      #
-      # Absent secrets → skip with a loud warning so forks and dry runs still
-      # build. Present secrets → any failure fails the job.
-      - name: Code-sign application binary
-        shell: pwsh
+      - name: All errors of the Windows self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
         working-directory: fincept-qt
+        run: python ../.github/scripts/ci_errors.py selftests.log "the Windows self-tests"
+
+      # ── Sign the program: SignPath Foundation ─────────────────────────────
+      # Free code signing for open source (docs/CODE_SIGNING_POLICY.md). The certificate stays with
+      # SignPath: this job hands over a file as a workflow artifact, SignPath checks that this workflow
+      # built it from this repository, an approver of the project confirms, and the signed file comes back.
+      # Twice: the program before it is packed, then the installer (SignPath cannot open a Qt installer).
+      # Only our own files are signed; Qt, OpenSSL and yt-dlp stay as their projects publish them.
+      #
+      # Switched on by the repository secret SIGNPATH_API_TOKEN and the variables
+      #   SIGNPATH_ORGANIZATION_ID   from the SignPath organization page
+      #   SIGNPATH_SIGNING_POLICY    test-signing, later release-signing
+      # A tag never uses the test certificate: Windows trusts it nowhere. Try it with "Run workflow".
+      # After the first signed release every release has to be signed: the terminal then refuses an
+      # update that is not (UpdateInstaller_win.cpp).
+      - name: Is this build signed?
+        id: signing
+        shell: bash
         env:
-          AZ_KV_URL: ${{ secrets.AZ_KV_URL }}
-          AZ_KV_CLIENT_ID: ${{ secrets.AZ_KV_CLIENT_ID }}
-          AZ_KV_SECRET: ${{ secrets.AZ_KV_SECRET }}
-          AZ_KV_CERT: ${{ secrets.AZ_KV_CERT }}
-          AZ_TENANT: ${{ secrets.AZ_TENANT }}
-          AZ_TIMESTAMP_URL: ${{ secrets.AZ_TIMESTAMP_URL }}
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -nE 's/^project\(FinceptTerminal VERSION ([0-9.]+).*/\1/p' fincept-qt/CMakeLists.txt)"
+          [ -n "$VERSION" ] || { echo "::error::no version in CMakeLists.txt"; exit 1; }
+          on=false
+          if [ -n "$TOKEN" ] && [ -n "$ORGANIZATION" ] && [ -n "$POLICY" ]; then
+            on=true
+            if [ "$GITHUB_REF_TYPE" = tag ] && [ "$POLICY" != release-signing ]; then
+              on=false
+              echo "::warning::SIGNPATH_SIGNING_POLICY is $POLICY: a release is not signed with the test certificate"
+            fi
+          fi
+          if [ "$on" = false ]; then
+            echo "::warning::The Windows program and its installer are NOT signed: SmartScreen will warn every user"
+            echo "### :warning: The Windows installer is not signed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          { echo "on=$on"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
+
+      - name: Hand over the program
+        id: unsigned-program
+        if: steps.signing.outputs.on == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-program
+          path: fincept-qt/build/Release/${{ env.APP_NAME }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the program (waits for the approval)
+        if: steps.signing.outputs.on == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: FinceptTerminal
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: application
+          github-artifact-id: ${{ steps.unsigned-program.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: fincept-qt/build/signed-program
+          parameters: |
+            version: "${{ steps.signing.outputs.version }}"
+
+      - name: Put the signed program in its place
+        if: steps.signing.outputs.on == 'true'
+        shell: pwsh
+        working-directory: fincept-qt/build
+        env:
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $secrets = @($env:AZ_KV_URL, $env:AZ_KV_CLIENT_ID, $env:AZ_KV_SECRET, $env:AZ_KV_CERT, $env:AZ_TENANT)
-          if ($secrets | Where-Object { [string]::IsNullOrWhiteSpace($_) }) {
-            Write-Host "::warning::==================== WINDOWS BUILD IS UNSIGNED ===================="
-            Write-Host "::warning::Code-signing secrets (AZ_KV_URL / AZ_KV_CLIENT_ID / AZ_KV_SECRET /"
-            Write-Host "::warning::AZ_KV_CERT / AZ_TENANT) are not set, so FinceptTerminal.exe and the"
-            Write-Host "::warning::installer will NOT be signed. Every user will hit a SmartScreen"
-            Write-Host "::warning::'unknown publisher' warning. Do not publish this as a real release."
-            Write-Host "::warning::=================================================================="
-            "FINCEPT_SIGNED=0" | Out-File -FilePath $env:GITHUB_ENV -Append
-            exit 0
-          }
-          $ts = if ([string]::IsNullOrWhiteSpace($env:AZ_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:AZ_TIMESTAMP_URL }
+          ../../.github/scripts/check_signature.ps1 "signed-program/${{ env.APP_NAME }}.exe" $env:POLICY
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item -Force "signed-program/${{ env.APP_NAME }}.exe" "Release/${{ env.APP_NAME }}.exe"
 
-          dotnet tool install --global AzureSignTool
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::AzureSignTool install failed"; exit 1 }
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-
-          # Our own build outputs. Qt's DLLs keep their upstream signatures (or
-          # lack thereof); re-signing third-party binaries buys nothing and
-          # would slow the job by minutes.
-          $targets = @('build/Release/FinceptTerminal.exe')
-          if (Test-Path 'build/Release/qgeoview.dll') { $targets += 'build/Release/qgeoview.dll' }
-
-          foreach ($t in $targets) {
-            Write-Host "Signing $t"
-            azuresigntool sign `
-              -kvu $env:AZ_KV_URL -kvi $env:AZ_KV_CLIENT_ID -kvs $env:AZ_KV_SECRET `
-              -kvc $env:AZ_KV_CERT -kvt $env:AZ_TENANT `
-              -tr $ts -td sha256 -fd sha256 -v $t
-            if ($LASTEXITCODE -ne 0) { Write-Host "::error::Signing failed for $t"; exit 1 }
-          }
-          "FINCEPT_SIGNED=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # The installer gets its details (name, version) from the Qt template it is made of;
+          # SignPath only signs files that carry them.
+          $rcedit = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+          Invoke-WebRequest 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $rcedit
+          if ((Get-FileHash $rcedit -Algorithm SHA256).Hash -ne '3E7801DB1A5EDBEC91B49A24A094AAD776CB4515488EA5A4CA2289C400EADE2A') { throw 'rcedit is not the file it was' }
+          $version = '${{ steps.signing.outputs.version }}'
+          & $rcedit (Join-Path $env:QT_IFW_DIR 'bin/installerbase.exe') `
+            --set-version-string ProductName 'Fincept Terminal' `
+            --set-version-string FileDescription 'Fincept Terminal Setup' `
+            --set-version-string CompanyName 'Fincept Corporation' `
+            --set-version-string LegalCopyright 'Copyright (C) Fincept Corporation. AGPL-3.0-or-later.' `
+            --set-product-version $version --set-file-version $version
+          if ($LASTEXITCODE -ne 0) { throw 'the installer template could not be given its details' }
 
       # ── Generate Installer ────────────────────────────────────────────────
       - name: Generate Installer (CPack IFW)
@@ -582,58 +629,47 @@ jobs:
           cpack -G IFW -C ${{ env.BUILD_TYPE }} --verbose
           ls -lh ${{ env.APP_NAME }}-*-setup* 2>/dev/null || ls -lh *.exe 2>/dev/null || true
 
-      # ── Authenticode sign the installer + verify the signature ────────────
-      # The installer is the file users actually download, so it needs its own
-      # signature (the signed payload inside is invisible to SmartScreen until
-      # after extraction). `signtool verify /pa` is the gate: when signing was
-      # supposed to happen it must succeed, and when it was skipped the run
-      # says so loudly in the job summary so an unsigned build can't ship
-      # unnoticed.
-      - name: Code-sign installer + verify
+      # ── Sign the installer ────────────────────────────────────────────────
+      # The file users download needs a signature of its own: Windows does not look inside it.
+      - name: Hand over the installer
+        id: unsigned-installer
+        if: steps.signing.outputs.on == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-installer
+          path: fincept-qt/build/${{ env.APP_NAME }}-${{ steps.signing.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the installer (waits for the approval)
+        if: steps.signing.outputs.on == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: FinceptTerminal
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: fincept-qt/build/signed-installer
+          parameters: |
+            version: "${{ steps.signing.outputs.version }}"
+
+      # What follows installs and uploads this file: the check of its contents runs on the signed one.
+      - name: Put the signed installer in its place
+        if: steps.signing.outputs.on == 'true'
         shell: pwsh
         working-directory: fincept-qt/build
         env:
-          AZ_KV_URL: ${{ secrets.AZ_KV_URL }}
-          AZ_KV_CLIENT_ID: ${{ secrets.AZ_KV_CLIENT_ID }}
-          AZ_KV_SECRET: ${{ secrets.AZ_KV_SECRET }}
-          AZ_KV_CERT: ${{ secrets.AZ_KV_CERT }}
-          AZ_TENANT: ${{ secrets.AZ_TENANT }}
-          AZ_TIMESTAMP_URL: ${{ secrets.AZ_TIMESTAMP_URL }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Get-ChildItem -Filter "${{ env.APP_NAME }}-*-windows-x64-setup.exe" | Select-Object -First 1
-          if (-not $setup) { Write-Host "::error::installer not found for signing"; exit 1 }
-
-          # signtool ships with the Windows SDK; pick the newest x64 build.
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-                      Sort-Object FullName -Descending | Select-Object -First 1
-
-          if ($env:FINCEPT_SIGNED -ne '1') {
-            Write-Host "::warning::Installer $($setup.Name) is UNSIGNED (no code-signing secrets configured)."
-            "### :warning: Windows installer is UNSIGNED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            "``$($setup.Name)`` was built without Authenticode signing — users will see a SmartScreen 'unknown publisher' block. Configure the AZ_KV_* / AZ_TENANT secrets before publishing." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            exit 0
-          }
-
-          $ts = if ([string]::IsNullOrWhiteSpace($env:AZ_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:AZ_TIMESTAMP_URL }
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          Write-Host "Signing installer: $($setup.Name)"
-          azuresigntool sign `
-            -kvu $env:AZ_KV_URL -kvi $env:AZ_KV_CLIENT_ID -kvs $env:AZ_KV_SECRET `
-            -kvc $env:AZ_KV_CERT -kvt $env:AZ_TENANT `
-            -tr $ts -td sha256 -fd sha256 -v $setup.FullName
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Installer signing failed"; exit 1 }
-
-          if (-not $signtool) { Write-Host "::error::signtool.exe not found — cannot verify the signature"; exit 1 }
-          Write-Host "Verifying with: $($signtool.FullName) verify /pa /v"
-          & $signtool.FullName verify /pa /v $setup.FullName
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::signtool verify /pa FAILED — the installer is not trusted by the Authenticode policy"; exit 1 }
-
-          # The exe inside the payload was signed before cpack — prove it, so a
-          # signed installer can never ship an unsigned application binary.
-          & $signtool.FullName verify /pa /v (Join-Path (Get-Location) 'Release\FinceptTerminal.exe')
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::signtool verify /pa FAILED for the packaged FinceptTerminal.exe"; exit 1 }
-          Write-Host "Installer + application signatures verified."
+          $name = '${{ env.APP_NAME }}-${{ steps.signing.outputs.version }}-windows-x64-setup.exe'
+          ../../.github/scripts/check_signature.ps1 "signed-installer/$name" $env:POLICY
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item -Force "signed-installer/$name" $name
 
       # ── Validate installer PAYLOAD (not just the stage dir) ───────────────
       # The smoke test above runs against build/Release — the *staged* dir,
@@ -746,7 +782,7 @@ jobs:
     name: Linux x64 .deb
     # Manual runs: "all" and "deb" build it, "flatpak" does not. Tag pushes
     # carry no inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'flatpak'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'deb'
     runs-on: ubuntu-22.04
 
     steps:
@@ -871,7 +907,15 @@ jobs:
 
       - name: Build
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel $(nproc) -- -k 0
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel $(nproc) -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the Linux build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py build.log "the Linux build"
 
       - name: Verify binary
         working-directory: fincept-qt
@@ -891,7 +935,13 @@ jobs:
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="${QT_ROOT_DIR}/lib:${LD_LIBRARY_PATH:-}"
-          bash ../.github/scripts/ci_app_checks.sh selftests "build/${{ env.APP_NAME }}" ci
+          bash ../.github/scripts/ci_app_checks.sh selftests "build/${{ env.APP_NAME }}" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the Linux self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py selftests.log "the Linux self-tests"
 
       # ── Bundle Qt into build/AppDir/usr (linuxdeploy; no AppImage) ────────
       # No distribution ships Qt 6.8 and the binary uses Qt private API (no ABI
@@ -1049,7 +1099,7 @@ jobs:
           install -d -m 755 "${DOC}"
           {
             echo "Fincept Terminal Community (${LAUNCHER})"
-            echo "Copyright (C) Fincept Corporation <support@fincept.in>"
+            echo "Copyright (C) Fincept Corporation <support@finceptterminal.ai>"
             echo "Source: https://github.com/Fincept-Corporation/FinceptTerminal"
             echo
             echo "Licensed under the GNU Affero General Public License, version 3 or later"
@@ -1059,7 +1109,7 @@ jobs:
             echo
             cat ../LICENSE
           } >"${DOC}/copyright"
-          printf '%s (%s) stable; urgency=medium\n\n  * Release %s; notes on the GitHub release page.\n\n -- Fincept Corporation <support@fincept.in>  %s\n' \
+          printf '%s (%s) stable; urgency=medium\n\n  * Release %s; notes on the GitHub release page.\n\n -- Fincept Corporation <support@finceptterminal.ai>  %s\n' \
             "${LAUNCHER}" "${VERSION}" "${VERSION}" "$(git log -1 --format=%cD)" | gzip -9n >"${DOC}/changelog.gz"
           install -D -m 644 packaging/linux/deb/lintian-overrides "${ROOT}/usr/share/lintian/overrides/${LAUNCHER}"
 
@@ -1201,7 +1251,7 @@ jobs:
             echo "Package: fincept-terminal-community"
             echo "Version: ${VERSION}"
             echo "Architecture: amd64"
-            echo "Maintainer: Fincept Corporation <support@fincept.in>"
+            echo "Maintainer: Fincept Corporation <support@finceptterminal.ai>"
             echo "Installed-Size: ${INSTALLED_SIZE}"
             echo "Depends: $(cat build/pkg-depends.txt)"
             # PortAudio: voice input (the sounddevice wheel does not bundle it on
@@ -1578,10 +1628,38 @@ jobs:
     name: macOS arm64 Installer
     # A manual run may ask for one Linux package alone; tag pushes carry no
     # inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'macos'
     runs-on: macos-15
 
     steps:
+      # First, because it takes seconds: Apple cancels the app-specific password when the password of the
+      # account changes, and without this check the build finds out an hour later, at the notarization.
+      - name: Check the Apple sign-in
+        env:
+          APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if OUT="$(xcrun notarytool history --apple-id "$APPLE_ID" --team-id "$TEAM_ID" \
+                        --password "$NOTARY_PASSWORD" --output-format json 2>&1)"; then
+              echo "::notice::Apple accepts the sign-in for the notarization"
+              exit 0
+            fi
+            if grep -qiE '401|invalid credentials' <<< "$OUT"; then
+              echo "::error::Apple refuses the sign-in (401). Create a new app-specific password at https://account.apple.com and store it as the repository secret MACOS_NOTARY_PASSWORD"
+              exit 1
+            fi
+            if grep -qi 'agreement' <<< "$OUT"; then
+              echo "::error::A required Apple Developer agreement is missing or has expired: the account holder has to accept it at https://developer.apple.com/account"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          # Neither yes nor no (a network problem, say): the notarization itself decides.
+          echo "::warning::The Apple sign-in could not be checked: $(head -c 300 <<< "$OUT" | tr '\n' ' ')"
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -1692,7 +1770,15 @@ jobs:
 
       - name: Build
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} -j $(sysctl -n hw.logicalcpu) -- -k 0
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} -j $(sysctl -n hw.logicalcpu) -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the macOS build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py build.log "the macOS build"
 
       # ── Verify ───────────────────────────────────────────────────────────
       - name: Verify binary
@@ -1724,7 +1810,13 @@ jobs:
           else
             BINARY="build/${{ env.APP_NAME }}"
           fi
-          bash ../.github/scripts/ci_app_checks.sh selftests "$BINARY" ci
+          bash ../.github/scripts/ci_app_checks.sh selftests "$BINARY" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the macOS self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py selftests.log "the macOS self-tests"
 
       # A self-test that dies with a signal prints nothing useful ("Trace/BPT trap: 5"). When
       # the step above fails, show the crashed thread of every crash report macOS wrote, so the
@@ -2812,7 +2904,7 @@ jobs:
   build-flatpak:
     name: Linux x86_64 Flatpak
     # Manual runs: "all" and "flatpak" build it, "deb" does not.
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'deb'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'flatpak'
     runs-on: ubuntu-24.04
     # Cold build (see "Build Flatpak bundle" on why there is no cache): ~20 min
     # on 48 cores locally, so expect a few hours on a 4-vCPU hosted runner.
@@ -3100,9 +3192,13 @@ jobs:
           set -euo pipefail
           flatpak-builder --force-clean --disable-rofiles-fuse \
             --state-dir=.flatpak-builder --repo=repo \
-            flatpak_app "flatpak-ci/${FLATPAK_APP_ID}.yml"
+            flatpak_app "flatpak-ci/${FLATPAK_APP_ID}.yml" 2>&1 | tee flatpak-build.log
           flatpak build-bundle repo "${{ steps.meta.outputs.bundle }}" "${FLATPAK_APP_ID}" \
             --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: All errors of the Flatpak build
+        if: failure()
+        run: python3 src/.github/scripts/ci_errors.py flatpak-build.log "the Flatpak build"
 
       # Blocking checks on what was exported (flatpak_app/ is the build dir
       # above): the runtime payload, the cleanup of the non-Flatpak
@@ -3229,6 +3325,8 @@ jobs:
       startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
+      id-token: write      # the attestation: GitHub vouches for who is signing
+      attestations: write
 
     outputs:
       # Pass the tag so update-readme can use it
@@ -3273,6 +3371,18 @@ jobs:
 
       - name: List release assets
         run: find dist -type f | sort
+
+      # A signed statement for every installer: this workflow built exactly this file from this commit.
+      # No key of ours is involved; users check it with `gh attestation verify` (docs/CODE_SIGNING_POLICY.md).
+      # Before the release is created: if it fails, nothing is published and this job can simply run again.
+      - name: Attest where the installers come from
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/windows/**
+            dist/linux/**
+            dist/macos/**
+            dist/flatpak/**
 
       # ── Update manifest: updates.json + updates.json.sig ──────────────────
       # The in-app updater fetches releases/latest/download/updates.json and
@@ -3345,6 +3455,10 @@ jobs:
             - macOS 13+ (Apple Silicon)
 
             See the [README](https://github.com/Fincept-Corporation/FinceptTerminal#readme) for full installation instructions.
+
+            Check that a file was built from this repository: `gh attestation verify <file> --repo Fincept-Corporation/FinceptTerminal`
+
+            [Code signing policy](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/docs/CODE_SIGNING_POLICY.md)
           files: |
             dist/windows/**
             dist/linux/**
